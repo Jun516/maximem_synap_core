@@ -22,6 +22,7 @@ from sqlalchemy import text
 
 from synap.cloud.database.connection import get_session_factory
 from synap.cloud.shared import edition
+from synap.cloud.shared.cache_keys import CacheKeyGenerator
 from synap.cloud.shared.conversation_id_norm import coerce_conversation_id
 
 logger = logging.getLogger(__name__)
@@ -433,6 +434,30 @@ class ConversationTracker:
                     await self._redis.expire(redis_key, 14400)  # 4h TTL
                 except Exception as e:
                     logger.warning(f"Redis raw buffer write failed (non-fatal): {e}")
+
+            # Invalidate the L2 conversation-context cache so the next fetch
+            # rebuilds recent_turns instead of serving the pre-turn snapshot for
+            # up to TTL_L2 (30 min). The key must be built exactly as the read
+            # path in RetrievalManager._get_short_term_context, including the
+            # conversation_id and the "anonymous" fallback.
+            #
+            # The authenticated REST entry point passes client/customer/user;
+            # the gRPC convenience path (record_conversation_event) does not
+            # forward that identity. Building a key there would produce an empty
+            # or anonymous key that cannot match the real cached entry, so only
+            # invalidate when the identity is present and skip it otherwise.
+            # Best-effort: a failure never blocks the message from landing.
+            if self._redis is not None and client_id is not None:
+                try:
+                    l2_key = CacheKeyGenerator.l2_user_context_key(
+                        client_id=client_id,
+                        customer_id=customer_id or "",
+                        user_id=user_id or "anonymous",
+                        conversation_id=conversation_id,
+                    )
+                    await self._redis.delete(l2_key)
+                except Exception as e:
+                    logger.warning(f"L2 context invalidation failed (non-fatal): {e}")
 
             # Check if compaction needed (non-blocking)
             try:

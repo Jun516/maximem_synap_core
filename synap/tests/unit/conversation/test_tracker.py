@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from synap.cloud.application.conversation.tracker import ConversationTracker
+from synap.cloud.shared.cache_keys import CacheKeyGenerator
 
 
 @pytest.fixture
@@ -944,3 +945,119 @@ class TestAutoCompactionCarriesTheClientId:
         await tracker._maybe_trigger_compaction("conv-1", session)
         sql = str(session.execute.call_args[0][0]).lower()
         assert "join instance" in sql and "client_id" in sql
+
+
+# -----------------------------------------------------------------------
+# record_message — L2 conversation-context invalidation (issue #20)
+# -----------------------------------------------------------------------
+
+class TestRecordMessageL2Invalidation:
+    """Issue #20: appending a turn must invalidate the L2 conversation-context
+    cache. Otherwise the cached ConversationContext keeps serving stale
+    recent_turns for its whole 30-minute TTL (TTL_L2) after a new turn lands.
+
+    Two entry points feed record_message: the authenticated REST route, which
+    forwards client/customer/user, and the gRPC convenience path
+    (record_conversation_event), which does not. The delete runs only when the
+    identity is present, so the gRPC path skips it instead of deleting a key
+    that cannot match the real cached entry.
+    """
+
+    @pytest.mark.asyncio
+    async def test_deletes_l2_key_matching_read_path(
+        self, tracker_with_redis, mock_redis, mock_session_factory
+    ):
+        with patch(
+            "synap.cloud.application.conversation.tracker.get_session_factory",
+            return_value=mock_session_factory,
+        ):
+            await tracker_with_redis.record_message(
+                conversation_id=CONV_UUID,
+                session_id=SESS_UUID,
+                role="user",
+                content="new turn",
+                client_id="client-1",
+                customer_id="cust-1",
+                user_id="user-1",
+            )
+
+        # The invalidated key must be byte-identical to the one the read path
+        # builds in RetrievalManager._get_short_term_context.
+        expected_key = CacheKeyGenerator.l2_user_context_key(
+            client_id="client-1",
+            customer_id="cust-1",
+            user_id="user-1",
+            conversation_id=CONV_UUID,
+        )
+        mock_redis.delete.assert_called_once_with(expected_key)
+
+    @pytest.mark.asyncio
+    async def test_anonymous_user_uses_anonymous_in_key(
+        self, tracker_with_redis, mock_redis, mock_session_factory
+    ):
+        with patch(
+            "synap.cloud.application.conversation.tracker.get_session_factory",
+            return_value=mock_session_factory,
+        ):
+            await tracker_with_redis.record_message(
+                conversation_id=CONV_UUID,
+                session_id=SESS_UUID,
+                role="user",
+                content="anon turn",
+                client_id="client-1",
+                customer_id="cust-1",
+            )  # user_id omitted → None, read path falls back to "anonymous"
+
+        expected_key = CacheKeyGenerator.l2_user_context_key(
+            client_id="client-1",
+            customer_id="cust-1",
+            user_id="anonymous",
+            conversation_id=CONV_UUID,
+        )
+        mock_redis.delete.assert_called_once_with(expected_key)
+
+    @pytest.mark.asyncio
+    async def test_grpc_entry_without_identity_skips_delete(
+        self, tracker_with_redis, mock_redis, mock_session_factory
+    ):
+        # The gRPC convenience path (record_conversation_event) calls
+        # record_message without client/customer/user. Deleting there would
+        # build an empty/anonymous key that cannot match the real cached entry,
+        # so the invalidation is skipped rather than silently missing.
+        with patch(
+            "synap.cloud.application.conversation.tracker.get_session_factory",
+            return_value=mock_session_factory,
+        ):
+            message_id = await tracker_with_redis.record_message(
+                conversation_id=CONV_UUID,
+                session_id=SESS_UUID,
+                role="user",
+                content="grpc turn",
+            )  # no client_id / customer_id / user_id
+
+        mock_redis.delete.assert_not_called()
+        # The message still lands even though no invalidation is attempted.
+        uuid.UUID(message_id)
+
+    @pytest.mark.asyncio
+    async def test_invalidation_failure_does_not_block_insert(
+        self, tracker_with_redis, mock_redis, mock_session_factory
+    ):
+        mock_redis.delete = AsyncMock(side_effect=Exception("redis down"))
+        with patch(
+            "synap.cloud.application.conversation.tracker.get_session_factory",
+            return_value=mock_session_factory,
+        ):
+            message_id = await tracker_with_redis.record_message(
+                conversation_id=CONV_UUID,
+                session_id=SESS_UUID,
+                role="user",
+                content="still stored",
+                client_id="client-1",
+                customer_id="cust-1",
+                user_id="user-1",
+            )
+
+        # The message row still lands and an id is returned even if the
+        # best-effort cache invalidation fails.
+        uuid.UUID(message_id)
