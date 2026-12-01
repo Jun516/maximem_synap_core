@@ -437,25 +437,30 @@ class ConversationTracker:
 
             # Invalidate the L2 conversation-context cache so the next fetch
             # rebuilds recent_turns instead of serving the pre-turn snapshot for
-            # up to TTL_L2 (30 min). The key must be built exactly as the read
-            # path in RetrievalManager._get_short_term_context, including the
-            # conversation_id and the "anonymous" fallback.
+            # up to TTL_L2 (30 min).
             #
-            # The authenticated REST entry point passes client/customer/user;
+            # The read path builds this key from a RESOLVED scope
+            # (ScopeHierarchy): its client/customer segments are UUIDs, while
+            # the user segment is the caller's id. Reusing the raw external
+            # ids here would build a key the read path never wrote and the
+            # delete would silently miss, so the identity is resolved the same
+            # way first.
+            #
+            # The authenticated REST entry point forwards client/customer/user;
             # the gRPC convenience path (record_conversation_event) does not
-            # forward that identity. Building a key there would produce an empty
-            # or anonymous key that cannot match the real cached entry, so only
-            # invalidate when the identity is present and skip it otherwise.
-            # Best-effort: a failure never blocks the message from landing.
+            # forward a client id. Only invalidate when it is present and skip
+            # it otherwise. Best-effort: a failure never blocks the message.
             if self._redis is not None and client_id is not None:
                 try:
-                    l2_key = CacheKeyGenerator.l2_user_context_key(
+                    l2_key = await self._resolve_l2_context_key(
                         client_id=client_id,
-                        customer_id=customer_id or "",
-                        user_id=user_id or "anonymous",
+                        instance_id=instance_id,
+                        customer_id=customer_id,
+                        user_id=user_id,
                         conversation_id=conversation_id,
                     )
-                    await self._redis.delete(l2_key)
+                    if l2_key is not None:
+                        await self._redis.delete(l2_key)
                 except Exception as e:
                     logger.warning(f"L2 context invalidation failed (non-fatal): {e}")
 
@@ -467,6 +472,48 @@ class ConversationTracker:
                 logger.warning(f"Compaction trigger check failed (non-fatal): {e}")
 
         return message_id
+
+    async def _resolve_l2_context_key(
+        self,
+        client_id: str,
+        instance_id: Optional[str],
+        customer_id: Optional[str],
+        user_id: Optional[str],
+        conversation_id: str,
+    ) -> Optional[str]:
+        """Build the L2 user-context key with the SAME resolved identity the
+        read path uses.
+
+        ``RetrievalManager`` builds this key from a resolved
+        ``ScopeHierarchy``: the client and customer segments are the UUIDs
+        produced by ``build_scope_with_maca_mapped`` (an external customer
+        name such as ``cust-1`` maps to a UUID), while the user segment is
+        the caller's id (``decision.user_id``), falling back to
+        ``"anonymous"``. Building the key from the raw external customer id
+        would name a key the read path never wrote, so the delete would
+        silently miss and the stale context would survive its TTL.
+
+        Returns the key, or ``None`` when the identity cannot be resolved;
+        the caller treats ``None`` as a skip rather than deleting a key that
+        cannot match the real entry.
+        """
+        from synap.cloud.shared.id_mapper import get_id_mapper
+        from synap.cloud.shared.scope import build_scope_with_maca_mapped
+
+        mapper = get_id_mapper()
+        scope = await build_scope_with_maca_mapped(
+            mapper=mapper,
+            client_id=client_id,
+            instance_id=instance_id or client_id,
+            user_id=user_id,
+            customer_id=customer_id,
+        )
+        return CacheKeyGenerator.l2_user_context_key(
+            client_id=scope.client_id,
+            customer_id=str(scope.customer_id) if scope.customer_id else "",
+            user_id=user_id or "anonymous",
+            conversation_id=conversation_id,
+        )
 
     async def count_messages(self, conversation_id: str) -> Optional[int]:
         """How many user and assistant messages the conversation holds.

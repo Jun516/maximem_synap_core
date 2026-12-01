@@ -950,11 +950,115 @@ class TestAutoCompactionCarriesTheClientId:
 # -----------------------------------------------------------------------
 # record_message — L2 conversation-context invalidation (issue #20)
 # -----------------------------------------------------------------------
+#
+# The external names are deliberately NOT UUIDs. They are the raw strings a
+# client SDK sends, and the review finding is that the write path must resolve
+# them to the same UUIDs the read path puts in the L2 key, or the delete names
+# a key that never existed and silently misses.
+
+from synap.cloud.application.client_api.retrieval_manager import RetrievalManager
+from synap.cloud.application.compaction.models import ConversationMessage
+from synap.cloud.shared.scope import (
+    build_scope_with_maca_mapped,
+    customer_deterministic_uuid,
+    parse_or_deterministic_uuid,
+    user_deterministic_uuid,
+)
+
+RAW_CLIENT = "client-1"
+RAW_INSTANCE = "inst-1"
+RAW_CUSTOMER = "cust-1"
+RAW_USER = "user-1"
+
+
+class FakeRedis:
+    """In-memory Redis with just enough of the async surface to hold the L2
+    key across fetch/write/fetch and prove the delete really removes it."""
+
+    def __init__(self):
+        self.store = {}
+
+    async def get(self, key):
+        return self.store.get(key)
+
+    async def set(self, key, value, ex=None):
+        self.store[key] = value
+
+    async def delete(self, key):
+        return 1 if self.store.pop(key, None) is not None else 0
+
+    async def rpush(self, key, value):
+        self.store.setdefault(key, []).append(value)
+
+    async def expire(self, key, seconds):
+        return True
+
+
+class FakeIdMapper:
+    """DB-free IdMapper returning the same deterministic UUIDs the real mapper
+    derives, so real scope resolution runs without a database."""
+
+    async def resolve_client(self, client_id):
+        return parse_or_deterministic_uuid(client_id)
+
+    async def resolve_instance(self, instance_id):
+        return parse_or_deterministic_uuid(instance_id)
+
+    async def resolve_customer(self, client_id, external_customer_id, *, client_uuid=None):
+        if client_uuid is None:
+            client_uuid = parse_or_deterministic_uuid(client_id)
+        return customer_deterministic_uuid(client_uuid, external_customer_id)
+
+    async def resolve_user(
+        self, client_id, external_user_id, external_customer_id=None,
+        *, customer_uuid=None, is_b2c=False,
+    ):
+        if is_b2c and customer_uuid is not None:
+            return customer_uuid
+        if customer_uuid is None:
+            customer_uuid = await self.resolve_customer(
+                client_id, external_customer_id or RAW_CUSTOMER,
+            )
+        return user_deterministic_uuid(
+            customer_uuid, external_user_id, is_b2c=is_b2c,
+        )
+
+
+async def _build_resolved_scope(fake_mapper, user_id=RAW_USER):
+    # Build the scope from the SAME inputs the record_message call uses. On a
+    # B2C instance the resolver collapses user/customer onto one identity, so
+    # the customer UUID differs when no user is sent; pass the real user input
+    # rather than assuming the named user.
+    #
+    # attach_scope_chain writes registry/DB metadata. It is additive and never
+    # raises, but patch it to keep this unit test hermetic and log-free.
+    with patch(
+        "synap.cloud.shared.scope.attach_scope_chain",
+        new=AsyncMock(return_value=None),
+    ):
+        return await build_scope_with_maca_mapped(
+            mapper=fake_mapper,
+            client_id=RAW_CLIENT,
+            instance_id=RAW_INSTANCE,
+            user_id=user_id,
+            customer_id=RAW_CUSTOMER,
+        )
+
+
+def _expected_l2_key(scope, user_segment):
+    """The exact L2 key the read path builds in fetch_short_term_context."""
+    return CacheKeyGenerator.l2_user_context_key(
+        client_id=scope.client_id,
+        customer_id=str(scope.customer_id),
+        user_id=user_segment,
+        conversation_id=CONV_UUID,
+    )
+
 
 class TestRecordMessageL2Invalidation:
     """Issue #20: appending a turn must invalidate the L2 conversation-context
-    cache. Otherwise the cached ConversationContext keeps serving stale
-    recent_turns for its whole 30-minute TTL (TTL_L2) after a new turn lands.
+    cache, else the cached ConversationContext serves stale recent_turns for its
+    whole 30-minute TTL after the new turn lands.
 
     Two entry points feed record_message: the authenticated REST route, which
     forwards client/customer/user, and the gRPC convenience path
@@ -965,99 +1069,276 @@ class TestRecordMessageL2Invalidation:
 
     @pytest.mark.asyncio
     async def test_deletes_l2_key_matching_read_path(
-        self, tracker_with_redis, mock_redis, mock_session_factory
+        self, mock_session_factory
     ):
+        fake_redis = FakeRedis()
+        fake_mapper = FakeIdMapper()
+        scope = await _build_resolved_scope(fake_mapper)
+        expected_key = _expected_l2_key(scope, RAW_USER)
+
+        # Simulate the read path having cached the pre-turn snapshot.
+        await fake_redis.set(expected_key, "stale-snapshot")
+        delete_spy = AsyncMock(wraps=fake_redis.delete)
+        fake_redis.delete = delete_spy
+
+        tracker = ConversationTracker(redis_client=fake_redis)
         with patch(
             "synap.cloud.application.conversation.tracker.get_session_factory",
             return_value=mock_session_factory,
+        ), patch(
+            "synap.cloud.shared.id_mapper.get_id_mapper",
+            return_value=fake_mapper,
+        ), patch(
+            "synap.cloud.shared.scope.attach_scope_chain",
+            new=AsyncMock(return_value=None),
         ):
-            await tracker_with_redis.record_message(
+            await tracker.record_message(
                 conversation_id=CONV_UUID,
                 session_id=SESS_UUID,
                 role="user",
                 content="new turn",
-                client_id="client-1",
-                customer_id="cust-1",
-                user_id="user-1",
+                client_id=RAW_CLIENT,
+                instance_id=RAW_INSTANCE,
+                customer_id=RAW_CUSTOMER,
+                user_id=RAW_USER,
             )
 
-        # The invalidated key must be byte-identical to the one the read path
-        # builds in RetrievalManager._get_short_term_context.
-        expected_key = CacheKeyGenerator.l2_user_context_key(
-            client_id="client-1",
-            customer_id="cust-1",
-            user_id="user-1",
-            conversation_id=CONV_UUID,
-        )
-        mock_redis.delete.assert_called_once_with(expected_key)
+        # The delete targets the resolved key, not the raw external names, and
+        # the stale snapshot is actually gone.
+        delete_spy.assert_called_once_with(expected_key)
+        assert await fake_redis.get(expected_key) is None
 
     @pytest.mark.asyncio
     async def test_anonymous_user_uses_anonymous_in_key(
-        self, tracker_with_redis, mock_redis, mock_session_factory
+        self, mock_session_factory
     ):
+        fake_redis = FakeRedis()
+        fake_mapper = FakeIdMapper()
+        # No user is sent, so resolve the scope with user_id=None to get the
+        # customer UUID this exact request produces.
+        scope = await _build_resolved_scope(fake_mapper, user_id=None)
+        expected_key = _expected_l2_key(scope, "anonymous")
+
+        await fake_redis.set(expected_key, "stale-snapshot")
+        delete_spy = AsyncMock(wraps=fake_redis.delete)
+        fake_redis.delete = delete_spy
+
+        tracker = ConversationTracker(redis_client=fake_redis)
         with patch(
             "synap.cloud.application.conversation.tracker.get_session_factory",
             return_value=mock_session_factory,
+        ), patch(
+            "synap.cloud.shared.id_mapper.get_id_mapper",
+            return_value=fake_mapper,
+        ), patch(
+            "synap.cloud.shared.scope.attach_scope_chain",
+            new=AsyncMock(return_value=None),
         ):
-            await tracker_with_redis.record_message(
+            await tracker.record_message(
                 conversation_id=CONV_UUID,
                 session_id=SESS_UUID,
                 role="user",
                 content="anon turn",
-                client_id="client-1",
-                customer_id="cust-1",
-            )  # user_id omitted → None, read path falls back to "anonymous"
+                client_id=RAW_CLIENT,
+                instance_id=RAW_INSTANCE,
+                customer_id=RAW_CUSTOMER,
+            )  # user_id omitted → read path falls back to "anonymous"
 
-        expected_key = CacheKeyGenerator.l2_user_context_key(
-            client_id="client-1",
-            customer_id="cust-1",
-            user_id="anonymous",
-            conversation_id=CONV_UUID,
-        )
-        mock_redis.delete.assert_called_once_with(expected_key)
+        delete_spy.assert_called_once_with(expected_key)
+        assert await fake_redis.get(expected_key) is None
 
     @pytest.mark.asyncio
     async def test_grpc_entry_without_identity_skips_delete(
-        self, tracker_with_redis, mock_redis, mock_session_factory
+        self, mock_session_factory
     ):
         # The gRPC convenience path (record_conversation_event) calls
         # record_message without client/customer/user. Deleting there would
         # build an empty/anonymous key that cannot match the real cached entry,
         # so the invalidation is skipped rather than silently missing.
+        fake_redis = FakeRedis()
+        delete_spy = AsyncMock(wraps=fake_redis.delete)
+        fake_redis.delete = delete_spy
+
+        tracker = ConversationTracker(redis_client=fake_redis)
         with patch(
             "synap.cloud.application.conversation.tracker.get_session_factory",
             return_value=mock_session_factory,
         ):
-            message_id = await tracker_with_redis.record_message(
+            message_id = await tracker.record_message(
                 conversation_id=CONV_UUID,
                 session_id=SESS_UUID,
                 role="user",
                 content="grpc turn",
             )  # no client_id / customer_id / user_id
 
-        mock_redis.delete.assert_not_called()
+        delete_spy.assert_not_called()
         # The message still lands even though no invalidation is attempted.
         uuid.UUID(message_id)
 
     @pytest.mark.asyncio
     async def test_invalidation_failure_does_not_block_insert(
-        self, tracker_with_redis, mock_redis, mock_session_factory
+        self, mock_session_factory
     ):
-        mock_redis.delete = AsyncMock(side_effect=Exception("redis down"))
+        fake_redis = FakeRedis()
+        fake_mapper = FakeIdMapper()
+        fake_redis.delete = AsyncMock(side_effect=Exception("redis down"))
+
+        tracker = ConversationTracker(redis_client=fake_redis)
         with patch(
             "synap.cloud.application.conversation.tracker.get_session_factory",
             return_value=mock_session_factory,
+        ), patch(
+            "synap.cloud.shared.id_mapper.get_id_mapper",
+            return_value=fake_mapper,
+        ), patch(
+            "synap.cloud.shared.scope.attach_scope_chain",
+            new=AsyncMock(return_value=None),
         ):
-            message_id = await tracker_with_redis.record_message(
+            message_id = await tracker.record_message(
                 conversation_id=CONV_UUID,
                 session_id=SESS_UUID,
                 role="user",
                 content="still stored",
-                client_id="client-1",
-                customer_id="cust-1",
-                user_id="user-1",
+                client_id=RAW_CLIENT,
+                instance_id=RAW_INSTANCE,
+                customer_id=RAW_CUSTOMER,
+                user_id=RAW_USER,
             )
 
         # The message row still lands and an id is returned even if the
         # best-effort cache invalidation fails.
         uuid.UUID(message_id)
+
+
+class TestResolveL2ContextKey:
+    """Directly pin the review defect: the write-path key must carry the
+    resolved customer UUID, never the raw external customer name."""
+
+    @pytest.mark.asyncio
+    async def test_resolves_customer_to_uuid_not_raw(self):
+        fake_mapper = FakeIdMapper()
+        scope = await _build_resolved_scope(fake_mapper)
+        tracker = ConversationTracker(redis_client=FakeRedis())
+
+        with patch(
+            "synap.cloud.shared.id_mapper.get_id_mapper",
+            return_value=fake_mapper,
+        ), patch(
+            "synap.cloud.shared.scope.attach_scope_chain",
+            new=AsyncMock(return_value=None),
+        ):
+            key = await tracker._resolve_l2_context_key(
+                client_id=RAW_CLIENT,
+                instance_id=RAW_INSTANCE,
+                customer_id=RAW_CUSTOMER,
+                user_id=RAW_USER,
+                conversation_id=CONV_UUID,
+            )
+
+        # Byte-identical to the read-path key built from the resolved scope,
+        # and the raw customer name appears nowhere in it.
+        assert key == _expected_l2_key(scope, RAW_USER)
+        assert str(scope.customer_id) in key
+        assert RAW_CUSTOMER not in key
+
+
+class TestFetchWriteFetch:
+    """The maintainer's requested end-to-end shape: fetch, write, fetch.
+
+    Proves that after a turn is written the next fetch cannot return the
+    pre-write snapshot. The write removes the L2 key, so the second fetch
+    misses the cache and rebuilds recent_turns from the source, which now
+    holds the new turn.
+    """
+
+    @pytest.mark.asyncio
+    async def test_second_fetch_after_write_sees_new_turn(
+        self, mock_session_factory
+    ):
+        fake_redis = FakeRedis()
+        fake_mapper = FakeIdMapper()
+        scope = await _build_resolved_scope(fake_mapper)
+
+        # The "source of truth" the read path rebuilds from. It starts with one
+        # turn and gains the new turn once record_message lands.
+        source_messages = [
+            ConversationMessage(
+                message_id="m1", role="user", content="first turn",
+                timestamp=datetime.now(timezone.utc),
+            ),
+        ]
+
+        async def _load_raw(conversation_id, after_timestamp=None):
+            return list(source_messages)
+
+        compaction_storage = MagicMock()
+        compaction_storage.load_raw_messages_from_redis = AsyncMock(
+            side_effect=_load_raw,
+        )
+
+        reader = RetrievalManager.__new__(RetrievalManager)
+        reader.cache = fake_redis
+        reader.compaction_storage = compaction_storage
+        reader._write_audit_st_snapshot = AsyncMock(return_value=None)
+        reader._l2_context_is_older_than_newest_compaction = AsyncMock(
+            return_value=False,
+        )
+
+        async def _fetch():
+            return await reader.fetch_short_term_context(
+                conversation_id=CONV_UUID,
+                instance_id=str(scope.instance_id),
+                user_id=RAW_USER,
+                client_id=scope.client_id,
+                customer_id=str(scope.customer_id),
+            )
+
+        # 1. First fetch: L2 miss, builds from the one-turn source and caches
+        # the snapshot under the resolved key.
+        _, ctx_before = await _fetch()
+        assert [t["content"] for t in ctx_before.recent_turns] == ["first turn"]
+        assert await fake_redis.get(_expected_l2_key(scope, RAW_USER)) is not None
+
+        # 2. A repeat fetch hits the L2 cache and serves that same snapshot,
+        # proving the cache (and thus the staleness risk) is really in place.
+        _, ctx_cached = await _fetch()
+        assert [t["content"] for t in ctx_cached.recent_turns] == ["first turn"]
+
+        # 3. The new turn lands in the source, then record_message runs.
+        source_messages.append(
+            ConversationMessage(
+                message_id="m2", role="user", content="second turn",
+                timestamp=datetime.now(timezone.utc),
+            ),
+        )
+        writer = ConversationTracker(redis_client=fake_redis)
+        with patch(
+            "synap.cloud.application.conversation.tracker.get_session_factory",
+            return_value=mock_session_factory,
+        ), patch(
+            "synap.cloud.shared.id_mapper.get_id_mapper",
+            return_value=fake_mapper,
+        ), patch(
+            "synap.cloud.shared.scope.attach_scope_chain",
+            new=AsyncMock(return_value=None),
+        ):
+            await writer.record_message(
+                conversation_id=CONV_UUID,
+                session_id=SESS_UUID,
+                role="user",
+                content="second turn",
+                client_id=RAW_CLIENT,
+                instance_id=RAW_INSTANCE,
+                customer_id=RAW_CUSTOMER,
+                user_id=RAW_USER,
+            )
+
+        # The resolved L2 key the reader cached is now gone.
+        assert await fake_redis.get(_expected_l2_key(scope, RAW_USER)) is None
+
+        # 4. Second fetch: L2 miss again, rebuilds from the two-turn source and
+        # returns the new turn rather than the stale one-turn snapshot.
+        _, ctx_after = await _fetch()
+        assert [t["content"] for t in ctx_after.recent_turns] == [
+            "first turn", "second turn",
+        ]
